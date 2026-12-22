@@ -43,7 +43,8 @@ export const NATIVE_VIDEO_PATCH = String.raw`
     let targetWidth = state.targetWidth || lastWidth, targetHeight = state.targetHeight || lastHeight;
     let sourceWidth = state.sourceWidth || lastWidth, sourceHeight = state.sourceHeight || lastHeight;
     let configurationVersion = state.configurationVersion || 0, requestId = 0;
-    let lastTimestampUs = null, closed = false, cleaned = false, pending = 0;
+    let lastTimestampUs = null, closed = false, cleaned = false;
+    let pendingFrame = null, writerBlocked = false, lastBlockedWriteCount = null;
     let constructionFailures = 0, drawFailures = 0, loggedFailure = false;
     let track = null, writer = null, canvas = null, ctx2d = null, kind = null;
     const subscriptions = [];
@@ -84,13 +85,22 @@ export const NATIVE_VIDEO_PATCH = String.raw`
     const firstFrame = new Promise(resolve => { settleFirst = resolve; });
     const finishFirst = value => { if (!firstSettled) { firstSettled = true; clearTimeout(startupTimer); settleFirst(value); } };
     const startupTimer = setTimeout(() => fail('first renderer frame timed out'), 3000);
-    const statsTimer = setInterval(flushCounters, 10000);
+    const statsTimer = setInterval(() => {
+      flushCounters();
+      if (!pendingFrame && !(writerBlocked && writer.desiredSize <= 0)) { lastBlockedWriteCount = null; return; }
+      if (lastBlockedWriteCount === counters.written) { fail('video writer stopped accepting frames'); return; }
+      lastBlockedWriteCount = counters.written;
+    }, 10000);
     const retire = () => {
       if (closed) return false;
       closed = true; finishFirst(false); clearInterval(statsTimer); flushCounters();
       tracing = false; clearTimeout(traceLease);
       for (const unsubscribe of subscriptions.splice(0)) { try { unsubscribe(); } catch (e) {} }
       try { if (writer) Promise.resolve(writer.abort ? writer.abort() : writer.close()).catch(() => {}); } catch (e) {}
+      if (pendingFrame) {
+        try { pendingFrame.close(); } catch (e) {}
+        pendingFrame = null;
+      }
       return true;
     };
     const fail = reason => {
@@ -177,7 +187,9 @@ export const NATIVE_VIDEO_PATCH = String.raw`
           traceArrivalAt = traceAt; traceTimestampUs = meta.timestampUs;
         }
         if (writer && writer.desiredSize === null) { fail('writer closed'); return; }
-        if (writer && (writer.desiredSize <= 0 || pending > 0)) { counters.backpressure++; return; }
+        if (writer && (writer.desiredSize <= 0 || pendingFrame)) {
+          writerBlocked = true; counters.backpressure++; return;
+        }
         // Must match capture_color.h: limited-range BT.709, after SDR conversion.
         const init = { format: 'NV12', codedWidth: meta.width, codedHeight: meta.height, timestamp: meta.timestampUs,
           colorSpace: { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false } };
@@ -194,12 +206,27 @@ export const NATIVE_VIDEO_PATCH = String.raw`
         if (traceAt !== null) observeTrace('construction', performance.now() - traceAt);
         lastWidth = meta.width; lastHeight = meta.height; lastTimestampUs = meta.timestampUs;
         if (writer) {
-          pending++; counters.accepted++;
+          pendingFrame = vf; writerBlocked = false; counters.accepted++;
+          const releaseFrame = () => {
+            if (pendingFrame !== vf) return;
+            pendingFrame = null;
+            try { vf.close(); } catch (e) {}
+          };
           let write;
           const writeAt = tracing ? performance.now() : null;
           try { write = writer.write(vf); }
-          catch (e) { pending--; counters.writeFailures++; try { vf.close(); } catch (e2) {} fail('writer threw'); return; }
-          Promise.resolve(write).then(() => { counters.written++; if (!closed) { if (tracing && writeAt !== null) observeTrace('write', performance.now() - writeAt); finishFirst(true); } }, () => { counters.writeFailures++; fail('writer rejected frame'); }).finally(() => { pending--; try { vf.close(); } catch (e) {} });
+          catch (e) { counters.writeFailures++; releaseFrame(); fail('writer threw'); return; }
+          Promise.resolve(write).then(() => {
+            releaseFrame();
+            if (closed) return;
+            writerBlocked = false; counters.written++;
+            if (tracing && writeAt !== null) observeTrace('write', performance.now() - writeAt);
+            finishFirst(true);
+          }, () => {
+            releaseFrame();
+            if (closed) return;
+            counters.writeFailures++; fail('writer rejected frame');
+          });
         } else {
           try {
             if (canvas.width !== meta.width || canvas.height !== meta.height) { canvas.width = meta.width; canvas.height = meta.height; }
