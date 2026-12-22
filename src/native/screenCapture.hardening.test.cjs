@@ -380,6 +380,42 @@ test("first write rejection and synchronous writer failure cannot pass readiness
     built.cleanup();
   }
 });
+test("a hung write after startup ends the track and releases its frame", async () => {
+  const pending = deferred();
+  let writes = 0;
+  const h = renderer({
+    write: () => (++writes === 1 ? Promise.resolve() : pending.promise),
+  });
+  const built = h.build();
+  h.emit();
+  assert.equal(await built.confirmSessionLive(), true);
+  const sample = [...h.intervals.values()][0];
+  sample();
+  sample();
+  assert.equal(
+    built.track.readyState,
+    "live",
+    "a static share can remain quiet",
+  );
+
+  let ended = 0;
+  built.track.addEventListener("ended", () => ended++);
+  h.emit();
+  sample();
+  assert.equal(built.track.readyState, "live");
+  sample();
+  assert.equal(built.track.readyState, "ended");
+  assert.match(h.logs.at(-1), /writer stopped accepting frames/);
+  assert.equal(h.closedFrames(), 2);
+  assert.equal(
+    h.frames.size + h.states.size + h.timers.size + h.intervals.size,
+    0,
+  );
+  pending.resolve();
+  await tick();
+  assert.equal(ended, 1);
+  assert.equal(h.closedFrames(), 2);
+});
 test("canvas readiness requires a successful draw/request; repeated draw failure retires it", async () => {
   for (const drawFails of [false, true]) {
     const h = renderer({ canvas: true, drawFails }),
@@ -780,7 +816,10 @@ async function audioSetupRace(sourceDies, timesOut = false, early = null) {
   let stateReads = 0;
   const screenBridge = {
     getState: async () => {
-      if (early === "state" && ++stateReads === 1) {
+      if (
+        (early === "state" || early === "state-timeout") &&
+        ++stateReads === 1
+      ) {
         entered.resolve();
         return initialState.promise;
       }
@@ -820,7 +859,10 @@ async function audioSetupRace(sourceDies, timesOut = false, early = null) {
     native: {
       screenCapture: screenBridge,
       appAudio: {
-        getState: async () => ({ active: true, sampleRate: 48000 }),
+        getState: async () => ({
+          active: early !== "state-timeout",
+          sampleRate: 48000,
+        }),
         onChunk: () => () => {},
         listenerCount: () => 1,
         stop: () => {
@@ -863,6 +905,21 @@ async function audioSetupRace(sourceDies, timesOut = false, early = null) {
     "live",
     "Chromium stays available while the audio worklet loads",
   );
+  if (early === "state-timeout") {
+    assert.equal(timers.size, 1);
+    for (const fn of [...timers.values()]) fn();
+    const result = await pending;
+    assert.equal(result.getVideoTracks()[0], original);
+    assert.equal(nativeStops, 0);
+    initialState.resolve(captureState());
+    await tick();
+    assert.equal(nativeStops, 1);
+    assert.equal(frameListener ?? null, null);
+    original.stop();
+    assert.equal(nativeStops, 1);
+    assert.equal(timers.size, 0);
+    return;
+  }
   if (early) {
     original.stop();
     original.dispatchEvent(new Event("ended"));
@@ -940,6 +997,8 @@ test("source death before the first renderer frame promptly retires both produce
   audioSetupRace(true, false, "first-frame"));
 test("source death before a delayed state reply retires its native session once", () =>
   audioSetupRace(true, false, "state"));
+test("native state timeout returns Chromium video and retires a late native session", () =>
+  audioSetupRace(false, false, "state-timeout"));
 test("renderer failure ends only its owning main session once", async () => {
   const h = mainHarness();
   try {
