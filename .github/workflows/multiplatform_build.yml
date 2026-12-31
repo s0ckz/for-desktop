@@ -51,4 +51,47 @@ jobs:
         run: pnpm ci -F stoat-desktop
 
       - name: Build
+        if: runner.os != 'macOS'
         run: pnpm package
+
+      # macOS has no release job yet, so this is the only place its makers run
+      # at all: `make` packages first, then produces the .dmg and the .zip.
+      # No Apple credentials are present here, so the app is ad-hoc signed --
+      # see the MAC_SIGNING_IDENTITY comment in forge.config.ts.
+      - name: Make (macOS)
+        if: runner.os == 'macOS'
+        run: pnpm make
+
+      # Packaging succeeding says nothing about whether the result starts. On
+      # Apple Silicon a binary whose signature does not verify is killed by the
+      # kernel at exec, before any of our code runs, and the build that
+      # produced it is green all the way through. Staying alive for a few
+      # seconds is the only check that catches that.
+      - name: Launch smoke test (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          APP="out/Stoat-darwin-$(node -p process.arch)/Stoat.app"
+          plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist"
+          codesign --display --verbose=2 "$APP" 2>&1 | grep -E '^(Signature|Authority|TeamIdentifier)' || true
+          codesign --verify --deep --strict "$APP"
+
+          "$APP/Contents/MacOS/stoat-desktop" --hidden &
+          PID=$!
+          sleep 15
+          if ! kill -0 "$PID" 2>/dev/null; then
+            wait "$PID" && CODE=0 || CODE=$?
+            echo "::error::Stoat.app exited within 15s of launch (exit code $CODE; 137 means it was killed, which on Apple Silicon usually means an invalid code signature)."
+            exit 1
+          fi
+          kill "$PID"
+
+      - name: Upload macOS build
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stoat-macos-${{ runner.arch }}
+          path: |
+            out/make/**/*.dmg
+            out/make/**/*.zip
+          if-no-files-found: error
+          retention-days: 14

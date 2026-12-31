@@ -104,6 +104,19 @@ mise assets
 
 Currently, this is required to build, any forks are expected to provide their own assets.
 
+### Building for macOS
+
+`mise make` on a Mac produces `out/make/Stoat-<version>-<arch>.dmg` and `out/make/zip/darwin/<arch>/Stoat-darwin-<arch>-<version>.zip`. The host has to run macOS 26 with Xcode 26 or newer: the app icon is an Icon Composer `.icon` bundle, which only that `actool` can compile.
+
+Without Apple credentials the app is ad-hoc signed. It runs, but Gatekeeper blocks a downloaded copy until the user allows it under System Settings → Privacy & Security, and auto-update (Squirrel.Mac) refuses to run at all. A Developer ID build needs the certificate in the keychain and these variables set for `make`:
+
+| Variable | Purpose |
+| --- | --- |
+| `APPLE_SIGNING_IDENTITY` | Certificate common name, e.g. `Developer ID Application: Example Ltd (TEAMID1234)`. Enables signing. |
+| `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Apple ID, an app-specific password for it, and the team id. With all three set as well, the app is notarised. |
+
+The `Multiplatform Build` workflow uploads the ad-hoc signed `.dmg` and `.zip` from every run as the `stoat-macos-ARM64` artifact. macOS builds are not attached to releases yet.
+
 ## Screen share diagnostics
 
 The [native capture plan](docs/native-capture-plan.md) records the tested WGC
