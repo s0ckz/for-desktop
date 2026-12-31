@@ -67,16 +67,20 @@ jobs:
       # Packaging succeeding says nothing about whether the result starts. On
       # Apple Silicon a binary whose signature does not verify is killed by the
       # kernel at exec, before any of our code runs, and the build that
-      # produced it is green all the way through. Staying alive for a few
-      # seconds is the only check that catches that. The x64 build runs under
-      # Rosetta, which does not enforce signatures, so for it this only proves
-      # the cross-built app and its native modules load.
+      # produced it is green all the way through.
+      #
+      # "Started" means the main process reached `ready`: the marker is the
+      # first line initAppAudio() logs from that handler. Merely staying alive
+      # is not enough for the x64 build -- under Rosetta the process spends
+      # its first launch being translated and survives for a long time without
+      # having run a line of ours.
       - name: Launch smoke test (macOS)
         if: runner.os == 'macOS'
         run: |
           for ARCH in arm64 x64; do
             APP="out/Stoat-darwin-$ARCH/Stoat.app"
             BIN="$APP/Contents/MacOS/stoat-desktop"
+            LOG="$RUNNER_TEMP/stoat-$ARCH.log"
             echo "::group::$ARCH"
             plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist"
             lipo -archs "$BIN"
@@ -88,12 +92,24 @@ jobs:
               continue
             fi
 
-            "$BIN" --hidden &
+            "$BIN" --hidden >"$LOG" 2>&1 &
             PID=$!
-            sleep 15
-            if ! kill -0 "$PID" 2>/dev/null; then
-              wait "$PID" && CODE=0 || CODE=$?
-              echo "::error::The $ARCH Stoat.app exited within 15s of launch (exit code $CODE; 137 means it was killed, which on Apple Silicon usually means an invalid code signature)."
+            STARTED=
+            for _ in $(seq 180); do
+              if grep -q -e "--- session start ---" "$LOG"; then STARTED=1; break; fi
+              kill -0 "$PID" 2>/dev/null || break
+              sleep 1
+            done
+            cat "$LOG"
+
+            if [ -z "$STARTED" ]; then
+              if kill -0 "$PID" 2>/dev/null; then
+                kill -9 "$PID" 2>/dev/null || true
+                echo "::error::The $ARCH Stoat.app was still running after 180s but never reached app start."
+              else
+                wait "$PID" && CODE=0 || CODE=$?
+                echo "::error::The $ARCH Stoat.app exited before app start (exit code $CODE; 137 means it was killed, which on Apple Silicon usually means an invalid code signature)."
+              fi
               exit 1
             fi
 
