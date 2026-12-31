@@ -14,6 +14,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+import { version } from "./package.json";
+
 // import { globSync } from "node:fs";
 
 const STRINGS = {
@@ -79,7 +81,16 @@ const makers: ForgeConfig["makers"] = [
   new MakerZIP({}),
   // macOS only. The .zip above is what Squirrel.Mac auto-update consumes; the
   // .dmg is the drag-to-Applications download a person actually opens.
-  new MakerDMG({ format: "ULFO" }),
+  //
+  // The name carries the architecture because Forge runs the makers of every
+  // requested architecture concurrently and MakerDMG builds at a fixed
+  // `<name>.dmg`, only renaming it afterwards: left at its default,
+  // `make --arch=arm64,x64` fails with "Target already exists".
+  new MakerDMG((arch) => ({
+    format: "ULFO",
+    name: `${STRINGS.name}-${version}-${arch}`,
+    title: STRINGS.name,
+  })),
   new MakerFlatpak({
     options: {
       id: "chat.stoat.StoatDesktop",
