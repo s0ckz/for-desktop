@@ -1,31 +1,45 @@
-// System audio for a whole-screen share on macOS, minus the apps that must
-// never be in it: this app's own output (the call the sharer is on) and the
-// voice/chat apps the caller names.
+// Screen share audio on macOS, in the two shapes win-app-audio provides on
+// Windows and with the same wire format (48 kHz interleaved stereo s16
+// chunks), so everything downstream of it -- appAudio.ts, the injected page
+// patch -- is shared:
+//
+//   startSystemExcluding()  whole-screen share: everything audible except
+//                           this app's own output (the call the sharer is
+//                           on) and the voice/chat apps the caller names.
+//   start()                 window share: only the application that owns the
+//                           shared window.
 //
 // Chromium's own tap (`audio: "loopback"`) can leave out its own process and
-// nothing else, so the exclusion list needs a tap of our own. This is the
-// macOS counterpart of win-app-audio's startSystemExcluding() and speaks the
-// same wire format -- 48 kHz interleaved stereo s16 chunks -- so everything
-// downstream of it (appAudio.ts, the injected page patch) is shared.
-//
-// Mechanism, all CoreAudio process-tap API (macOS 14.2+):
-//   1. a global tap that mixes every process except a list of process objects
+// nothing else, and has no per-application mode Electron exposes, hence a
+// tap of our own. Mechanism, all CoreAudio process-tap API (macOS 14.2+):
+//   1. a tap over a list of process objects -- "everything but these" for
+//      the system mix, "only these" for a window share
 //   2. a private aggregate device whose only member is that tap
 //   3. an IOProc on the aggregate device, which is where the samples arrive
-// The exclusion list is a list of *process objects*, and an excluded app may
-// start (or first open an audio device) after the share began, so the list
-// is recomputed on every mixState() call and pushed to the live tap.
+// The list is of *process objects*, which come and go: a voice app can start
+// mid-share, and an application often has no audio process at all until it
+// first plays something. So the list is recomputed once a second and pushed
+// to the live tap.
 //
-// Everything except the IOProc runs on the JS thread.
+// Everything except the IOProc runs on the JS thread, the rescan timer
+// included (the main dispatch queue is that thread in an Electron main
+// process).
+#import <AppKit/AppKit.h>
 #import <CoreAudio/AudioHardware.h>
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
 #import <CoreAudio/CoreAudio.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #include <libproc.h>
 #include <sys/param.h>
+#include <sys/proc_info.h>
+
+#include <unistd.h>
 
 #include <atomic>
+#include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <set>
 #include <string>
@@ -68,8 +82,6 @@ struct AudioProcess {
   std::string name;
 };
 
-enum class Verdict { kIncluded, kBlocklist, kSelf };
-
 struct Session {
   AudioObjectID tap = kAudioObjectUnknown;
   AudioObjectID aggregate = kAudioObjectUnknown;
@@ -80,11 +92,19 @@ struct Session {
   // call in, including the case where CoreAudio refuses to let go of it.
   std::shared_ptr<Session>* holder = nullptr;
 
-  std::vector<std::string> blocklist;  // lowercase bundle ids
+  // false: system mix, the tap lists what is left out.
+  // true: window share, the tap lists what is let in.
+  bool include = false;
+  std::vector<std::string> blocklist;  // system mix; lowercase bundle ids
+  pid_t root_pid = 0;                  // window share; owner of the window
+  std::string root_bundle;             // window share; lowercase, may be ""
   std::string self_bundle;             // lowercase
-  std::set<AudioObjectID> excluded_objects;
-  std::vector<AudioProcess> included;
+  // The process objects currently handed to the tap, in whichever sense
+  // `include` gives them.
+  std::set<AudioObjectID> tap_objects;
+  std::vector<AudioProcess> in_mix;
   uint32_t scans = 0;
+  dispatch_source_t timer = nil;
 
   Napi::ThreadSafeFunction on_chunk;
   std::atomic<bool> running{false};
@@ -164,11 +184,36 @@ bool ListProcesses(std::vector<AudioProcess>& out, std::string& error) {
   return true;
 }
 
-Verdict Classify(const Session& session, const AudioProcess& process) {
+bool IsSelf(const Session& session, const std::string& lower_name) {
+  return IsSameOrSubBundle(lower_name, session.self_bundle);
+}
+
+// Whether `pid` was started, directly or not, by `ancestor`. Helpers that do
+// not share their application's bundle id are still its children.
+bool IsDescendantOf(pid_t pid, pid_t ancestor) {
+  if (pid <= 1 || ancestor <= 1) return false;
+  for (int depth = 0; depth < 8; ++depth) {
+    struct proc_bsdinfo info = {};
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) !=
+        static_cast<int>(sizeof(info))) {
+      return false;
+    }
+    pid = static_cast<pid_t>(info.pbi_ppid);
+    if (pid == ancestor) return true;
+    if (pid <= 1) return false;
+  }
+  return false;
+}
+
+// Whether this process's sound belongs in what the far end hears. This app
+// itself never does, in either mode: its output is the call.
+bool InMix(const Session& session, const AudioProcess& process) {
   const std::string name = ToLowerAscii(process.name);
-  if (IsSameOrSubBundle(name, session.self_bundle)) return Verdict::kSelf;
-  if (MatchesAny(name, session.blocklist)) return Verdict::kBlocklist;
-  return Verdict::kIncluded;
+  if (IsSelf(session, name)) return false;
+  if (!session.include) return !MatchesAny(name, session.blocklist);
+  return process.pid == session.root_pid ||
+         IsSameOrSubBundle(name, session.root_bundle) ||
+         IsDescendantOf(process.pid, session.root_pid);
 }
 
 NSArray<NSNumber*>* ToObjectArray(const std::set<AudioObjectID>& objects) {
@@ -260,6 +305,10 @@ OSStatus IoProc(AudioObjectID,
 // Reverses Start in the opposite order. Safe on a partially built session.
 void Teardown(const std::shared_ptr<Session>& session) {
   session->running.store(false, std::memory_order_release);
+  if (session->timer != nil) {
+    dispatch_source_cancel(session->timer);
+    session->timer = nil;
+  }
 
   bool io_thread_may_still_call = false;
   if (session->aggregate != kAudioObjectUnknown &&
@@ -297,8 +346,21 @@ void Teardown(const std::shared_ptr<Session>& session) {
   }
 }
 
-// Recomputes who is excluded and, if that changed, updates the live tap.
-// Also refreshes the device rate, which moves when the output device does.
+// Sorts the current audio processes into the mix or out of it, and fills in
+// the list the tap needs for that (see Session::include).
+void Sort(const Session& session, std::vector<AudioProcess> processes,
+          std::vector<AudioProcess>& in_mix,
+          std::set<AudioObjectID>& tap_objects) {
+  for (AudioProcess& process : processes) {
+    const bool mixed = InMix(session, process);
+    if (mixed == session.include) tap_objects.insert(process.object);
+    if (mixed) in_mix.push_back(std::move(process));
+  }
+}
+
+// Recomputes the tap's process list and, if it changed, updates the live
+// tap. Also refreshes the device rate, which moves when the output device
+// does.
 void Rescan(Session& session) {
   std::vector<AudioProcess> processes;
   std::string error;
@@ -308,26 +370,20 @@ void Rescan(Session& session) {
   }
   ++session.scans;
 
-  std::set<AudioObjectID> excluded;
-  std::vector<AudioProcess> included;
-  for (AudioProcess& process : processes) {
-    if (Classify(session, process) == Verdict::kIncluded) {
-      included.push_back(std::move(process));
-    } else {
-      excluded.insert(process.object);
-    }
-  }
-  session.included = std::move(included);
+  std::set<AudioObjectID> tap_objects;
+  std::vector<AudioProcess> in_mix;
+  Sort(session, std::move(processes), in_mix, tap_objects);
+  session.in_mix = std::move(in_mix);
 
-  if (excluded != session.excluded_objects) {
-    session.description.processes = ToObjectArray(excluded);
+  if (tap_objects != session.tap_objects) {
+    session.description.processes = ToObjectArray(tap_objects);
     const OSStatus status =
         SetTapDescription(session.tap, session.description);
     if (status == noErr) {
-      session.excluded_objects = std::move(excluded);
+      session.tap_objects = std::move(tap_objects);
     } else {
       // Left unequal on purpose so the next scan tries again.
-      g_last_error = Describe("updating the tap's exclusion list", status);
+      g_last_error = Describe("updating the tap's process list", status);
     }
   }
 
@@ -371,66 +427,30 @@ Napi::Value ListAudioProcesses(const Napi::CallbackInfo& info) {
   return result;
 }
 
-Napi::Value StartSystemExcluding(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
-  if (info.Length() < 2 || !info[0].IsArray() || !info[1].IsFunction()) {
-    Napi::TypeError::New(env, "expected (string[], function)")
-        .ThrowAsJavaScriptException();
-    return env.Undefined();
-  }
-  if (g_session) return Fail(env, "capture already running");
-
-  auto session = std::make_shared<Session>();
-  const Napi::Array names = info[0].As<Napi::Array>();
-  for (uint32_t i = 0; i < names.Length(); ++i) {
-    const Napi::Value entry = names.Get(i);
-    if (!entry.IsString()) continue;
-    std::string name = ToLowerAscii(entry.As<Napi::String>().Utf8Value());
-    if (!name.empty()) session->blocklist.push_back(std::move(name));
-  }
+std::string SelfBundle() {
   // Every sound this app makes comes out of a helper process whose bundle id
   // extends the main one, so the main id covers the whole app.
-  NSString* self_bundle = [[NSBundle mainBundle] bundleIdentifier];
-  if (self_bundle.UTF8String) {
-    session->self_bundle = ToLowerAscii(self_bundle.UTF8String);
-  }
+  NSString* bundle = [[NSBundle mainBundle] bundleIdentifier];
+  return bundle.UTF8String ? ToLowerAscii(bundle.UTF8String) : std::string();
+}
 
-  std::vector<AudioProcess> processes;
-  std::string error;
-  if (!ListProcesses(processes, error)) return Fail(env, error);
-
-  Napi::Object report = Napi::Object::New(env);
-  Napi::Array enumerated = Napi::Array::New(env);
-  Napi::Array blocked = Napi::Array::New(env);
-  Napi::Array started = Napi::Array::New(env);
-  uint32_t enumerated_count = 0, blocked_count = 0, started_count = 0;
-  for (const AudioProcess& process : processes) {
-    enumerated.Set(enumerated_count++, ToJs(env, process));
-    const Verdict verdict = Classify(*session, process);
-    if (verdict == Verdict::kIncluded) {
-      started.Set(started_count++, ToJs(env, process));
-      session->included.push_back(process);
-      continue;
-    }
-    Napi::Object entry = ToJs(env, process);
-    entry.Set("reason", Napi::String::New(env, verdict == Verdict::kSelf
-                                                   ? "self-tree"
-                                                   : "blocklist"));
-    blocked.Set(blocked_count++, entry);
-    session->excluded_objects.insert(process.object);
-  }
-  report.Set("enumerated", enumerated);
-  report.Set("blocked", blocked);
-  report.Set("started", started);
-  report.Set("failed", Napi::Array::New(env));
-
-  // Not bound to an output device: it follows the sound wherever it is
-  // played, so switching headphones mid-share needs no handling here.
-  session->description = [[CATapDescription alloc]
-      initStereoGlobalTapButExcludeProcesses:ToObjectArray(
-                                                 session->excluded_objects)];
+// Builds the tap, the aggregate device and the IOProc for a session whose
+// mode and process list are already set, and starts it. Returns what went
+// wrong, or an empty string; a failed session has been torn down.
+std::string Open(Napi::Env env,
+                 const std::shared_ptr<Session>& session,
+                 Napi::Function on_chunk) {
+  // Neither kind is bound to an output device: the tap follows the sound
+  // wherever it is played, so switching headphones mid-share needs no
+  // handling here.
+  NSArray<NSNumber*>* objects = ToObjectArray(session->tap_objects);
+  session->description =
+      session->include
+          ? [[CATapDescription alloc] initStereoMixdownOfProcesses:objects]
+          : [[CATapDescription alloc]
+                initStereoGlobalTapButExcludeProcesses:objects];
   if (session->description == nil) {
-    return Fail(env, "could not create the tap description");
+    return "could not create the tap description";
   }
   [session->description setName:@"Stoat screen share audio"];
   [session->description setPrivate:YES];
@@ -439,7 +459,7 @@ Napi::Value StartSystemExcluding(const Napi::CallbackInfo& info) {
       AudioHardwareCreateProcessTap(session->description, &session->tap);
   if (status != noErr || session->tap == kAudioObjectUnknown) {
     session->tap = kAudioObjectUnknown;
-    return Fail(env, Describe("creating the process tap", status));
+    return Describe("creating the process tap", status);
   }
 
   // The converter assumes float samples; say so now rather than emit noise.
@@ -452,7 +472,7 @@ Napi::Value StartSystemExcluding(const Napi::CallbackInfo& info) {
                       !(format.mFormatFlags & kAudioFormatFlagIsFloat) ||
                       format.mBitsPerChannel != 32)) {
     Teardown(session);
-    return Fail(env, "the tap's sample format is not 32-bit float");
+    return "the tap's sample format is not 32-bit float";
   }
 
   NSDictionary* aggregate_properties = @{
@@ -470,19 +490,19 @@ Napi::Value StartSystemExcluding(const Napi::CallbackInfo& info) {
   if (status != noErr || session->aggregate == kAudioObjectUnknown) {
     session->aggregate = kAudioObjectUnknown;
     Teardown(session);
-    return Fail(env, Describe("creating the aggregate device", status));
+    return Describe("creating the aggregate device", status);
   }
 
   double rate = ReadNominalSampleRate(session->aggregate);
   if (!(rate > 0.0) && have_format) rate = format.mSampleRate;
   if (!(rate > 0.0)) {
     Teardown(session);
-    return Fail(env, "could not determine the capture sample rate");
+    return "could not determine the capture sample rate";
   }
   session->input_rate.store(rate, std::memory_order_relaxed);
 
   session->on_chunk = Napi::ThreadSafeFunction::New(
-      env, info[1].As<Napi::Function>(), "mac-app-audio chunk", 0, 1);
+      env, on_chunk, "mac-app-audio chunk", 0, 1);
   session->on_chunk.Unref(env);  // never the reason the app stays open
 
   // The first call ever made by this app is where macOS shows the "System
@@ -494,7 +514,7 @@ Napi::Value StartSystemExcluding(const Napi::CallbackInfo& info) {
   if (status != noErr || session->io_proc == nullptr) {
     session->io_proc = nullptr;
     Teardown(session);
-    return Fail(env, Describe("attaching to the aggregate device", status));
+    return Describe("attaching to the aggregate device", status);
   }
 
   // Without the permission the tap still "works" and delivers silence.
@@ -503,22 +523,151 @@ Napi::Value StartSystemExcluding(const Napi::CallbackInfo& info) {
   status = SetTapDescription(session->tap, session->description);
   if (status != noErr) {
     Teardown(session);
-    return Fail(env,
-                Describe("probing the tap (System Audio Recording permission "
-                         "is probably not granted)",
-                         status));
+    return Describe("probing the tap (System Audio Recording permission is "
+                    "probably not granted)",
+                    status);
   }
 
   session->running.store(true, std::memory_order_release);
   status = AudioDeviceStart(session->aggregate, session->io_proc);
   if (status != noErr) {
     Teardown(session);
-    return Fail(env, Describe("starting the aggregate device", status));
+    return Describe("starting the aggregate device", status);
   }
+
+  // Weak, so a timer that fires during teardown finds nothing to do.
+  std::weak_ptr<Session> weak = session;
+  session->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                          dispatch_get_main_queue());
+  dispatch_source_set_timer(session->timer,
+                            dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                            NSEC_PER_SEC, NSEC_PER_SEC / 10);
+  dispatch_source_set_event_handler(session->timer, ^{
+    const std::shared_ptr<Session> live = weak.lock();
+    if (live && live == g_session) Rescan(*live);
+  });
+  dispatch_resume(session->timer);
 
   g_session = session;
   g_last_error.clear();
+  return std::string();
+}
+
+Napi::Value StartSystemExcluding(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 2 || !info[0].IsArray() || !info[1].IsFunction()) {
+    Napi::TypeError::New(env, "expected (string[], function)")
+        .ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  if (g_session) return Fail(env, "capture already running");
+
+  auto session = std::make_shared<Session>();
+  const Napi::Array names = info[0].As<Napi::Array>();
+  for (uint32_t i = 0; i < names.Length(); ++i) {
+    const Napi::Value entry = names.Get(i);
+    if (!entry.IsString()) continue;
+    std::string name = ToLowerAscii(entry.As<Napi::String>().Utf8Value());
+    if (!name.empty()) session->blocklist.push_back(std::move(name));
+  }
+  session->self_bundle = SelfBundle();
+
+  std::vector<AudioProcess> processes;
+  std::string error;
+  if (!ListProcesses(processes, error)) return Fail(env, error);
+
+  Napi::Object report = Napi::Object::New(env);
+  Napi::Array enumerated = Napi::Array::New(env);
+  Napi::Array blocked = Napi::Array::New(env);
+  Napi::Array started = Napi::Array::New(env);
+  uint32_t enumerated_count = 0, blocked_count = 0, started_count = 0;
+  for (const AudioProcess& process : processes) {
+    enumerated.Set(enumerated_count++, ToJs(env, process));
+    if (InMix(*session, process)) {
+      started.Set(started_count++, ToJs(env, process));
+      continue;
+    }
+    Napi::Object entry = ToJs(env, process);
+    entry.Set("reason",
+              Napi::String::New(
+                  env, IsSelf(*session, ToLowerAscii(process.name))
+                           ? "self-tree"
+                           : "blocklist"));
+    blocked.Set(blocked_count++, entry);
+  }
+  report.Set("enumerated", enumerated);
+  report.Set("blocked", blocked);
+  report.Set("started", started);
+  report.Set("failed", Napi::Array::New(env));
+
+  Sort(*session, std::move(processes), session->in_mix, session->tap_objects);
+  error = Open(env, session, info[1].As<Napi::Function>());
+  if (!error.empty()) return Fail(env, error);
   return report;
+}
+
+// The process that owns a window, from the CGWindowID that the tail of a
+// desktopCapturer source id ("window:<id>:0") is. 0 when there is none.
+Napi::Value PidFromWindowHandle(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  int64_t window = 0;
+  if (info.Length() >= 1 && info[0].IsNumber()) {
+    window = info[0].As<Napi::Number>().Int64Value();
+  } else if (info.Length() >= 1 && info[0].IsString()) {
+    window = strtoll(info[0].As<Napi::String>().Utf8Value().c_str(), nullptr,
+                     10);
+  }
+  if (window <= 0 || window > UINT32_MAX) return Napi::Number::New(env, 0);
+
+  NSArray* windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+      kCGWindowListOptionIncludingWindow, static_cast<CGWindowID>(window)));
+  NSDictionary* entry = windows.firstObject;
+  NSNumber* pid = entry[(__bridge NSString*)kCGWindowOwnerPID];
+  return Napi::Number::New(env, pid ? pid.intValue : 0);
+}
+
+// Window share: only the application `pid` belongs to. The second argument
+// (win-app-audio's includeTree) is accepted and ignored -- an application
+// here is always its bundle plus its child processes, because the process
+// that owns the window is rarely the one that plays the sound.
+Napi::Value Start(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 3 || !info[0].IsNumber() || !info[2].IsFunction()) {
+    Napi::TypeError::New(env, "expected (number, boolean, function)")
+        .ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  if (g_session) return Fail(env, "capture already running");
+
+  auto session = std::make_shared<Session>();
+  session->include = true;
+  session->root_pid = info[0].As<Napi::Number>().Int32Value();
+  if (session->root_pid <= 1) return Fail(env, "invalid process id");
+  session->self_bundle = SelfBundle();
+
+  NSRunningApplication* application = [NSRunningApplication
+      runningApplicationWithProcessIdentifier:session->root_pid];
+  if (application.bundleIdentifier.UTF8String) {
+    session->root_bundle =
+        ToLowerAscii(application.bundleIdentifier.UTF8String);
+  }
+  // Sharing one of this app's own windows: the only audio it has is the
+  // call, which the far end must not get back.
+  if (IsSelf(*session, session->root_bundle) ||
+      session->root_pid == getpid()) {
+    return Fail(env, "refusing to capture this app's own audio");
+  }
+
+  std::vector<AudioProcess> processes;
+  std::string error;
+  if (!ListProcesses(processes, error)) return Fail(env, error);
+  // An empty list is normal -- the application has not played anything
+  // yet -- and the rescan picks its audio process up when it appears.
+  Sort(*session, std::move(processes), session->in_mix, session->tap_objects);
+
+  error = Open(env, session, info[2].As<Napi::Function>());
+  if (!error.empty()) return Fail(env, error);
+  return env.Undefined();
 }
 
 Napi::Value Stop(const Napi::CallbackInfo& info) {
@@ -538,8 +687,8 @@ Napi::Value LastError(const Napi::CallbackInfo& info) {
   return Napi::String::New(info.Env(), g_last_error);
 }
 
-// Not a pure snapshot: this is also the rescan tick (see the file header).
-// appAudio.ts calls it every couple of seconds for the whole share.
+// Rescans first, so what it reports is current rather than up to a second
+// old.
 Napi::Value MixState(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   Napi::Object state = Napi::Object::New(env);
@@ -547,7 +696,7 @@ Napi::Value MixState(const Napi::CallbackInfo& info) {
   if (g_session) {
     Rescan(*g_session);
     uint32_t index = 0;
-    for (const AudioProcess& process : g_session->included) {
+    for (const AudioProcess& process : g_session->in_mix) {
       clients.Set(index++, ToJs(env, process));
     }
   }
@@ -561,6 +710,9 @@ Napi::Value MixState(const Napi::CallbackInfo& info) {
 
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("isSupported", Napi::Function::New(env, IsSupported));
+  exports.Set("pidFromWindowHandle",
+              Napi::Function::New(env, PidFromWindowHandle));
+  exports.Set("start", Napi::Function::New(env, Start));
   exports.Set("listAudioProcesses",
               Napi::Function::New(env, ListAudioProcesses));
   exports.Set("startSystemExcluding",

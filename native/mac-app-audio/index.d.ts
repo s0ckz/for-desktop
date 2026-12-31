@@ -12,7 +12,7 @@ export type MixState = { running: boolean; clients: AudioProcess[]; scans: numbe
 /** Same shape as win-app-audio; see index.js for what differs on macOS. */
 declare const macAppAudio: {
   isSupported(): boolean;
-  /** Always 0: per-window audio is not implemented on macOS. */
+  /** Owner of a window by CGWindowID; 0 if unknown. */
   pidFromWindowHandle(handle: string | number): number;
   /** Always null ("cannot tell"). */
   windowState(handle: string | number): {
@@ -20,7 +20,7 @@ declare const macAppAudio: {
     visible: boolean;
     iconic: boolean;
   } | null;
-  /** Always throws. */
+  /** Capture only the application `pid` belongs to. `includeTree` is ignored. Throws on failure. */
   start(pid: number, includeTree: boolean, onChunk: (chunk: Buffer) => void): void;
   stop(): Promise<void>;
   lastError(): string;

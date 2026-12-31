@@ -17,12 +17,13 @@
 // the mix, so the far end of a screen share heard the call it was already on,
 // including its own voice coming back delayed.
 //
-// macOS has the whole-screen half only, through native/mac-app-audio: one
-// CoreAudio tap over everything audible except a list of applications,
-// rather than one client per included process. The list is the same idea --
-// MAC_VOICE_APP_BLOCKLIST below, plus this app's own bundle -- and the PCM
-// it produces takes the identical route to the renderer. Window shares have
-// no per-application audio there yet and stay video only.
+// macOS does both through native/mac-app-audio, with one CoreAudio tap per
+// share instead of one client per process: for a window, a tap over the
+// application that owns it (its bundle, helper bundles and child
+// processes); for a whole screen, a tap over everything audible except a
+// list of applications. That list is the same idea -- MAC_VOICE_APP_BLOCKLIST
+// below, plus this app's own bundle -- and the PCM either tap produces takes
+// the identical route to the renderer.
 //
 // Everything here degrades quietly: if the native module is missing, the OS
 // is too old, or activation fails, we report failure and the caller decides
@@ -356,8 +357,8 @@ function loadNative(): NativeModule | null {
     return null;
   }
   try {
-    // mac-app-audio exposes the same surface; its per-window entry points
-    // are inert, so only the whole-screen path does anything there.
+    // mac-app-audio exposes the same surface. The one gap is windowState(),
+    // which it answers with null ("cannot tell").
     native = (
       IS_MAC
         ? // eslint-disable-next-line @typescript-eslint/no-var-requires

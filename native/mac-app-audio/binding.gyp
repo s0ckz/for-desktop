@@ -5,7 +5,7 @@
       "include_dirs": ["<!(node -p \"require('path').dirname(require.resolve('node-addon-api/package.json'))\")"],
       "defines": ["NAPI_DISABLE_CPP_EXCEPTIONS"],
       "sources": ["src/addon.mm"],
-      "libraries": ["-framework CoreAudio", "-framework Foundation"],
+      "libraries": ["-framework AppKit", "-framework CoreAudio", "-framework CoreGraphics", "-framework Foundation"],
       "xcode_settings": {
         "CLANG_CXX_LANGUAGE_STANDARD": "c++17",
         "CLANG_ENABLE_OBJC_ARC": "YES",

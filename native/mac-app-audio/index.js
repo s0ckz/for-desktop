@@ -1,6 +1,5 @@
 // macOS counterpart of win-app-audio, exposing the same surface so
-// src/native/appAudio.ts can drive either one. Only the whole-screen mix is
-// implemented natively; the per-window entry points are inert (see below).
+// src/native/appAudio.ts can drive either one.
 //
 // Loading must never be fatal: a missing binary, or one that refuses to load
 // because the OS predates the tap API it links against (macOS 14.2), just
@@ -29,15 +28,29 @@ module.exports = {
       return false;
     }
   },
-  // Per-window audio is not implemented on macOS. Answering "no process" and
-  // "cannot tell" is exactly what appAudio.ts sees when no native module is
-  // loaded at all, so a window share behaves as it did before this module
-  // existed: video only.
-  pidFromWindowHandle: () => 0,
-  windowState: () => null,
-  start: () => {
-    throw new Error("per-window audio capture is not implemented on macOS");
+  /**
+   * Owning process id for a window, given the CGWindowID that is the middle
+   * part of a desktopCapturer source id ("window:<id>:0"). 0 if unknown.
+   */
+  pidFromWindowHandle: (handle) => {
+    try {
+      return native ? native.pidFromWindowHandle(handle) : 0;
+    } catch {
+      return 0;
+    }
   },
+  // Not implemented: null is "cannot tell", which is what callers already
+  // get when no native module is loaded, so the window re-acquire logic keeps
+  // its conservative path on macOS.
+  windowState: () => null,
+  /**
+   * Begin capturing only the application that `pid` belongs to: its bundle,
+   * its helper bundles and its child processes. `includeTree` exists for
+   * signature parity with win-app-audio and is ignored. Same wire format as
+   * startSystemExcluding below. Throws on failure, including when `pid` is
+   * this app itself.
+   */
+  start: (pid, includeTree, onChunk) => (native ? native.start(pid, includeTree, onChunk) : unavailable()),
   /**
    * Begin mixed capture of everything audible except this app and the apps
    * named in excludedBundleIds (lowercase bundle identifiers; an app's helper
@@ -69,10 +82,9 @@ module.exports = {
     }
   },
   /**
-   * The running mix: processes currently in it, scan count, last error. On
-   * macOS this call is also what re-applies the exclusion list to the live
-   * tap, so an excluded app that starts mid-share is only caught as often as
-   * this is called.
+   * The running capture: processes currently in it, scan count, last error.
+   * The native side re-applies its process list to the live tap once a second
+   * on its own; calling this forces a rescan first.
    */
   mixState: () => {
     try {
