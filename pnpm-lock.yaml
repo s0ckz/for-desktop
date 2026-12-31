@@ -127,6 +127,9 @@ importers:
         specifier: ^5.4.20
         version: 5.4.20(@types/node@24.10.13)(terser@5.49.0)
     optionalDependencies:
+      mac-app-audio:
+        specifier: file:native/mac-app-audio
+        version: file:native/mac-app-audio
       node-pipewire:
         specifier: 1.1.0
         version: 1.1.0(encoding@0.1.13)(supports-color@8.1.1)
@@ -2658,6 +2661,10 @@ packages:
   lru-cache@7.18.3:
     resolution: {integrity: sha512-jumlc0BIUrS3qJGgIkWZsyfAM7NCWiBcCDhnd+3NNM5KbBmLTgHVfWBcg6W+rLUsIpzpERPsvwUP7CckAQSOoA==}
     engines: {node: '>=12'}
+
+  mac-app-audio@file:native/mac-app-audio:
+    resolution: {directory: native/mac-app-audio, type: directory}
+    os: [darwin]
 
   macos-alias@0.2.12:
     resolution: {integrity: sha512-yiLHa7cfJcGRFq4FrR4tMlpNHb4Vy4mWnpajlSSIFM5k4Lv8/7BbbDLzCAVogWNl0LlLhizRp1drXv0hK9h0Yw==}
@@ -7019,6 +7026,11 @@ snapshots:
       yallist: 3.1.1
 
   lru-cache@7.18.3: {}
+
+  mac-app-audio@file:native/mac-app-audio:
+    dependencies:
+      node-addon-api: 8.9.2
+    optional: true
 
   macos-alias@0.2.12:
     dependencies:

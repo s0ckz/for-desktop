@@ -119,6 +119,17 @@ Without Apple credentials the app is ad-hoc signed. It runs, but Gatekeeper bloc
 
 The `Multiplatform Build` workflow uploads the ad-hoc signed `.dmg` and `.zip` for both architectures from every run as the `stoat-macos` artifact. macOS builds are not attached to releases yet.
 
+### Screen share audio on macOS
+
+A whole-screen share takes its sound from `native/mac-app-audio`, a CoreAudio process tap over everything audible except Stoat itself and the voice apps in `MAC_VOICE_APP_BLOCKLIST` (`src/native/appAudio.ts`). The PCM it produces follows the same path as the Windows system mix.
+
+- It needs macOS 14.2 or newer and the *System Audio Recording* permission. macOS asks for it on the first share with audio, and the app's main process waits for the answer.
+- Without either, the share is video only. `--allow-system-audio-mix` switches to Chromium's own tap instead, which leaves out Stoat but nothing else.
+- Window shares carry no audio on macOS.
+- An app on the blocklist that starts mid-share is excluded within about two seconds, the interval at which the exclusion list is re-applied.
+
+Diagnostics are written to `~/Library/Application Support/stoat-desktop/logs/app-audio.log`. `native/mac-app-audio/test-pcm.cc` covers the exclusion rule and the sample conversion and runs on any host; the CoreAudio half can only be exercised on a Mac.
+
 ## Screen share diagnostics
 
 The [native capture plan](docs/native-capture-plan.md) records the tested WGC

@@ -1,4 +1,5 @@
 allowBuilds:
+  mac-app-audio@file:native/mac-app-audio: true
   win-app-audio@file:native/win-app-audio: true
   win-capture@file:native/win-capture: true
   bufferutil: true

@@ -17,6 +17,13 @@
 // the mix, so the far end of a screen share heard the call it was already on,
 // including its own voice coming back delayed.
 //
+// macOS has the whole-screen half only, through native/mac-app-audio: one
+// CoreAudio tap over everything audible except a list of applications,
+// rather than one client per included process. The list is the same idea --
+// MAC_VOICE_APP_BLOCKLIST below, plus this app's own bundle -- and the PCM
+// it produces takes the identical route to the renderer. Window shares have
+// no per-application audio there yet and stay video only.
+//
 // Everything here degrades quietly: if the native module is missing, the OS
 // is too old, or activation fails, we report failure and the caller decides
 // what to do. For *either* mode that means sharing video with no audio at
@@ -72,6 +79,44 @@ export const VOICE_APP_BLOCKLIST = [
   "zoom.exe",
   "cpthost.exe",
 ];
+
+/**
+ * The same list for macOS, as bundle identifiers.
+ *
+ * An entry covers the application and its helper bundles
+ * ("com.hnc.Discord" also matches "com.hnc.Discord.helper"), which matters
+ * because Electron- and Chromium-based apps play their audio from a helper.
+ * Lowercase: mac-app-audio lowercases what CoreAudio reports before
+ * comparing.
+ */
+export const MAC_VOICE_APP_BLOCKLIST = [
+  "com.hnc.discord",
+  "com.hnc.discordptb",
+  "com.hnc.discordcanary",
+  "com.hnc.discorddevelopment",
+  "dev.vencord.vesktop",
+  "com.tinyspeck.slackmacgap",
+  "com.microsoft.teams",
+  "com.microsoft.teams2",
+  "us.zoom.xos",
+];
+
+const IS_MAC = process.platform === "darwin";
+
+/** The blocklist that applies on this platform. */
+const VOICE_APPS = IS_MAC ? MAC_VOICE_APP_BLOCKLIST : VOICE_APP_BLOCKLIST;
+
+/**
+ * Whether a process, as named by the native module's listAudioProcesses()
+ * (exe basename on Windows, bundle id on macOS), is on the blocklist. The
+ * native side makes the real decision; this mirrors its rule so the log can
+ * say which audible apps were kept out.
+ */
+function isBlocklisted(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (!IS_MAC) return VOICE_APPS.includes(lower);
+  return VOICE_APPS.some((id) => lower === id || lower.startsWith(`${id}.`));
+}
 
 // A packaged Electron app on Windows has no console attached, so anything we
 // print is lost. Diagnostics go to a file the user can actually find.
@@ -306,13 +351,20 @@ let nativeLoadError: string | null = null;
 
 function loadNative(): NativeModule | null {
   if (native || nativeLoadError) return native;
-  if (process.platform !== "win32") {
-    nativeLoadError = "not windows";
+  if (process.platform !== "win32" && !IS_MAC) {
+    nativeLoadError = "unsupported platform";
     return null;
   }
   try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    native = require("win-app-audio") as NativeModule;
+    // mac-app-audio exposes the same surface; its per-window entry points
+    // are inert, so only the whole-screen path does anything there.
+    native = (
+      IS_MAC
+        ? // eslint-disable-next-line @typescript-eslint/no-var-requires
+          require("mac-app-audio")
+        : // eslint-disable-next-line @typescript-eslint/no-var-requires
+          require("win-app-audio")
+    ) as NativeModule;
   } catch (err) {
     nativeLoadError = String((err as Error)?.message ?? err);
     log("native module unavailable:", nativeLoadError);
@@ -408,7 +460,9 @@ let refusedPidsLogged: Set<number> = new Set();
  * clients (a silence heartbeat, verified on this machine) -- so no chunks at
  * all, for anything meaningfully longer than that cadence, is an unambiguous
  * death signal, never a legitimately silent machine. Generous relative to
- * 10ms to absorb scheduler jitter under load.
+ * 10ms to absorb scheduler jitter under load. The same holds on macOS, where
+ * chunks follow the audio device's own IO cycle, which runs whether or not
+ * anything is playing.
  */
 const SYSTEM_STALL_MS = 1500;
 /**
@@ -629,7 +683,7 @@ async function beginCapture(
   // system mode
   let report: MixReport;
   try {
-    report = mod.startSystemExcluding(VOICE_APP_BLOCKLIST, onSystemChunk);
+    report = mod.startSystemExcluding(VOICE_APPS, onSystemChunk);
   } catch (err) {
     log(
       "capture failed to start (system mix):",
@@ -822,7 +876,7 @@ function checkSystemMembership() {
   const stillAudible = new Set<number>();
   for (const proc of audible) {
     stillAudible.add(proc.pid);
-    if (!VOICE_APP_BLOCKLIST.includes(proc.name.toLowerCase())) continue;
+    if (!isBlocklisted(proc.name)) continue;
     if (currentPids.has(proc.pid)) continue;
     if (refusedPidsLogged.has(proc.pid)) continue;
     refusedPidsLogged.add(proc.pid);
@@ -1011,8 +1065,10 @@ export function initAppAudio() {
     nativeLoadError ? `(${nativeLoadError})` : "",
   );
   log("per-process capture supported:", isAppAudioSupported());
-  log("voice-app blocklist:", VOICE_APP_BLOCKLIST);
-  if (mod) {
+  log("voice-app blocklist:", VOICE_APPS);
+  // Skipped on macOS: nothing there should touch CoreAudio's process list
+  // before the user has actually started a share.
+  if (mod && !IS_MAC) {
     try {
       log("audible processes at startup:", mod.listAudioProcesses());
     } catch (err) {

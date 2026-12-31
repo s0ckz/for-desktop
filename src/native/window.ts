@@ -358,9 +358,10 @@ function captureFpsCap(): number | null {
 }
 
 /**
- * macOS screen share audio: the whole system mix minus everything this app
- * plays -- which is the voice call, i.e. the same leak appAudio.ts exists to
- * prevent on Windows.
+ * What `--allow-system-audio-mix` means on macOS: the whole system mix minus
+ * everything this app plays. Other voice apps are still in it, which is why
+ * it is opt-in and why the default path is mac-app-audio's own tap (see
+ * appAudio.ts), the only one that can leave those out too.
  *
  * Plain `"loopback"` does not do that. In Electron 43 / Chromium 150 it taps
  * every process, ours included, and is only swapped for the excluding
@@ -398,8 +399,9 @@ const MAC_SYSTEM_AUDIO_WITHOUT_SELF = {
  * instead; if even that fails, we share video only and log why, rather than
  * silently reintroducing the leak. `--allow-system-audio-mix` is the
  * deliberate escape hatch back to Chromium's raw loopback, and it is now the
- * *only* route to it. macOS gets Chromium's own system tap with this app's
- * output excluded (see MAC_SYSTEM_AUDIO_WITHOUT_SELF). Linux has neither, so
+ * *only* route to it. macOS follows the same rule through mac-app-audio,
+ * except that its escape hatch is Chromium's tap with this app's own output
+ * still excluded (see MAC_SYSTEM_AUDIO_WITHOUT_SELF). Linux has neither, so
  * its behaviour (straight to loopback) is unchanged.
  */
 async function respondToDisplayMedia(
@@ -520,23 +522,27 @@ async function respondToDisplayMedia(
   // the bug this module exists to fix: it is the entire system mix,
   // including whatever voice call the sharer is on. So on Windows we share
   // video only by default, unless the user has opted into the raw mix with
-  // --allow-system-audio-mix. Non-Windows platforms never had a system-mix
-  // path to fall back from, so they go straight to loopback as before.
+  // --allow-system-audio-mix. The same goes for macOS, where "no system
+  // mix" also covers every release before 14.2 (no tap API) and a refused
+  // System Audio Recording permission. Linux never had a system-mix path to
+  // fall back from, so it goes straight to loopback as before.
+  const filtersSystemMix =
+    process.platform === "win32" || process.platform === "darwin";
   if (
-    process.platform === "win32" &&
+    filtersSystemMix &&
     !app.commandLine.hasSwitch("allow-system-audio-mix")
   ) {
     appAudioLog(
-      "screen share: no system-mix audio and Chromium loopback is disabled by default on Windows",
-      "(it would rebroadcast any voice call the sharer is on) - sharing video only;",
-      "pass --allow-system-audio-mix to opt into the raw system mix instead",
+      "screen share: no system-mix audio and Chromium loopback is disabled by default on this platform",
+      "(it would rebroadcast other voice apps the sharer has open) - sharing video only;",
+      "pass --allow-system-audio-mix to opt into the unfiltered system mix instead",
     );
     answer({ video: videoSource });
     return;
   }
   if (process.platform === "darwin") {
     appAudioLog(
-      "screen share: system audio through Chromium's tap, excluding this app's own output",
+      "screen share: system audio through Chromium's tap, excluding only this app's own output",
     );
     answer({ video: videoSource, audio: MAC_SYSTEM_AUDIO_WITHOUT_SELF });
     return;

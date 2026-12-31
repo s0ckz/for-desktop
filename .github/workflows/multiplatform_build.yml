@@ -69,11 +69,16 @@ jobs:
       # kernel at exec, before any of our code runs, and the build that
       # produced it is green all the way through.
       #
-      # "Started" means the main process reached `ready`: the marker is the
-      # first line initAppAudio() logs from that handler. Merely staying alive
-      # is not enough for the x64 build -- under Rosetta the process spends
-      # its first launch being translated and survives for a long time without
+      # "Started" means the main process reached `ready`: the marker is a
+      # line initAppAudio() logs from that handler. Merely staying alive is
+      # not enough for the x64 build -- under Rosetta the process spends its
+      # first launch being translated and survives for a long time without
       # having run a line of ours.
+      #
+      # The same log says whether mac-app-audio loaded, which is the only
+      # check that its one universal binary really carries both
+      # architectures and made it into the package. Nothing here opens an
+      # audio tap: that needs a permission prompt answered by a person.
       - name: Launch smoke test (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -96,7 +101,7 @@ jobs:
             PID=$!
             STARTED=
             for _ in $(seq 180); do
-              if grep -q -e "--- session start ---" "$LOG"; then STARTED=1; break; fi
+              if grep -q "per-process capture supported:" "$LOG"; then STARTED=1; break; fi
               kill -0 "$PID" 2>/dev/null || break
               sleep 1
             done
@@ -110,6 +115,12 @@ jobs:
                 wait "$PID" && CODE=0 || CODE=$?
                 echo "::error::The $ARCH Stoat.app exited before app start (exit code $CODE; 137 means it was killed, which on Apple Silicon usually means an invalid code signature)."
               fi
+              exit 1
+            fi
+
+            find "$APP" -name mac_app_audio.node -exec lipo -archs {} \;
+            if ! grep -q "native module loaded: true" "$LOG" || ! grep -q "per-process capture supported: true" "$LOG"; then
+              echo "::error::The $ARCH Stoat.app started, but mac-app-audio did not load (see the 'native module loaded' line above)."
               exit 1
             fi
 

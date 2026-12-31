@@ -235,45 +235,42 @@ const config: ForgeConfig = {
         );
       }
     },
-    // Copy the node-pipewire dist to the app on linux
     packageAfterCopy: async (_config, buildPath, _version, platform) => {
-      // Per-application screen share audio (Windows only). Ship the compiled
-      // addon plus its loader; node-addon-api is header-only and not needed at
-      // runtime, so node_modules is deliberately skipped.
-      if (platform === "win32") {
-        const from = "node_modules/win-app-audio";
-        const to = path.join(buildPath, "node_modules/win-app-audio");
+      // The native addons are file: dependencies, so Forge prunes them and
+      // each compiled binary has to be copied in by hand. Without this the
+      // app packages cleanly, finds no binary at runtime, and silently takes
+      // the fallback path -- which on Windows is exactly what the "Confirm
+      // addon shipped" gate in win-app-audio.yml exists to catch.
+      //
+      // win-app-audio: per-application screen share audio.
+      // win-capture:   GPU-downscaled window capture.
+      // mac-app-audio: screen share system audio minus voice apps. Built as
+      //                one universal binary, so the same file serves both the
+      //                arm64 and the x64 package.
+      const addons: Record<string, [name: string, binary: string][]> = {
+        win32: [
+          ["win-app-audio", "win_app_audio"],
+          ["win-capture", "win_capture"],
+        ],
+        darwin: [["mac-app-audio", "mac_app_audio"]],
+      };
+      for (const [name, binary] of addons[platform] ?? []) {
+        const from = path.join("node_modules", name);
+        const to = path.join(buildPath, "node_modules", name);
         fs.mkdirSync(path.join(to, "build/Release"), { recursive: true });
+        // node-addon-api is header-only and not needed at runtime, so the
+        // addon's own node_modules is deliberately skipped.
         for (const entry of [
           "package.json",
           "index.js",
           "index.d.ts",
-          "build/Release/win_app_audio.node",
+          `build/Release/${binary}.node`,
         ]) {
           fs.cpSync(path.join(from, entry), path.join(to, entry));
         }
       }
 
-      // GPU-downscaled window capture (Windows only). Same story as
-      // win-app-audio above: it is a file: dependency, so Forge prunes it and
-      // the compiled addon has to be copied in by hand. Without this the app
-      // packages cleanly, finds no binary at runtime, and silently falls back
-      // to Chromium capture at the old frame rate -- which is exactly what the
-      // "Confirm addon shipped" gate in win-app-audio.yml exists to catch.
-      if (platform === "win32") {
-        const from = "node_modules/win-capture";
-        const to = path.join(buildPath, "node_modules/win-capture");
-        fs.mkdirSync(path.join(to, "build/Release"), { recursive: true });
-        for (const entry of [
-          "package.json",
-          "index.js",
-          "index.d.ts",
-          "build/Release/win_capture.node",
-        ]) {
-          fs.cpSync(path.join(from, entry), path.join(to, entry));
-        }
-      }
-
+      // Copy the node-pipewire dist to the app on linux
       if (platform === "linux") {
         // Copy only the files we need to run the code, which is dist, LICENSE, and package.json
         fs.cpSync(
