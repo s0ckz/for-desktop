@@ -1339,8 +1339,9 @@ export function createMainWindow() {
   // Create display media request handler
   session.defaultSession.setDisplayMediaRequestHandler(
     (request, callback) => {
-      // If this never appears in the log, the OS picker handled the request and
-      // we never got the chance to pick per-app audio.
+      // If this never appears in the log, something other than this handler
+      // answered the request (see useSystemPicker below) and nothing here,
+      // audio included, ran.
       appAudioLog(
         "display media request received; audioRequested =",
         String(request.audioRequested),
@@ -1502,7 +1503,14 @@ export function createMainWindow() {
           cancel();
         });
     },
-    { useSystemPicker: true },
+    // Must stay false. With the system picker, macOS 15+ answers the request
+    // itself and -- as Electron documents -- never invokes the handler
+    // above. Everything this app does for a share hangs off that handler:
+    // its own picker with the "Share audio" choice, and the audio capture
+    // behind it (respondToDisplayMedia). A share picked through the OS came
+    // back with a video track only, which the web client reports as "Audio
+    // disabled by browser", whatever permissions had been granted.
+    { useSystemPicker: false },
   );
 
   // A single handler for the whole app's life, dispatching to whichever
