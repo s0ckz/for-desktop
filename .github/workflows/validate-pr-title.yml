@@ -1,10 +1,26 @@
 # DO NOT EDIT DIRECTLY IN REPOSITORY
 # Managed in Terraform templates
+#
+# The note above is upstream's, about its own Terraform-managed sync, which
+# this fork has no access to (see release-webhook.yml for the same caveat).
+# Deviated from here on purpose: upstream triggers this on
+# `pull_request_target`, and since December 2, 2026 GitHub blocks that event
+# by default in public repositories unless an Actions event policy allows
+# it. A blocked run never starts -- no job, no log, just "startup_failure" --
+# which is what every run of this workflow had been since then.
+#
+# `pull_request` is not blocked and is all this job needs: it reads the PR
+# title with a read-only token and uses no other secret. The one thing it
+# gives up is pull requests from forks, which the action documents as
+# unsupported under this trigger. Every PR here comes from a branch of this
+# repository. If that changes, the alternative is to keep
+# `pull_request_target` and have a repository admin add an Actions event
+# policy that allows it.
 
 name: "Lint PR"
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - reopened
