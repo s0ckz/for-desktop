@@ -358,6 +358,32 @@ function captureFpsCap(): number | null {
 }
 
 /**
+ * macOS screen share audio: the whole system mix minus everything this app
+ * plays -- which is the voice call, i.e. the same leak appAudio.ts exists to
+ * prevent on Windows.
+ *
+ * Plain `"loopback"` does not do that. In Electron 43 / Chromium 150 it taps
+ * every process, ours included, and is only swapped for the excluding
+ * variant when the page asked for `restrictOwnAudio` *and* the OS is 14.2 or
+ * newer (media::IsRestrictOwnAudioSupported). Naming the excluding device
+ * outright depends on neither: Chromium honours it on the CoreAudio tap path
+ * (14.2+, initStereoGlobalTapButExcludeProcesses over the audio service's
+ * own objects) and on the ScreenCaptureKit path before that
+ * (excludesCurrentProcessAudio).
+ *
+ * `{ id, name }` is not in Electron's typings. electron_browser_context.cc
+ * accepts it as a deliberate "escape hatch" and the id is a Chromium
+ * constant (AudioDeviceDescription::kLoopbackWithoutChromeId), so both can
+ * move on an Electron upgrade. They fail safe: an unrecognised shape rejects
+ * the request, and an unrecognised id yields a track with no audio. Neither
+ * falls back to the unfiltered mix.
+ */
+const MAC_SYSTEM_AUDIO_WITHOUT_SELF = {
+  id: "loopbackWithoutChrome",
+  name: "System audio",
+} as unknown as Electron.Streams["audio"];
+
+/**
  * Answer a display media request, preferring audio from just the shared
  * application.
  *
@@ -372,8 +398,9 @@ function captureFpsCap(): number | null {
  * instead; if even that fails, we share video only and log why, rather than
  * silently reintroducing the leak. `--allow-system-audio-mix` is the
  * deliberate escape hatch back to Chromium's raw loopback, and it is now the
- * *only* route to it. Non-Windows platforms have no appAudio system-mix path
- * to fall back from, so their behaviour (straight to loopback) is unchanged.
+ * *only* route to it. macOS gets Chromium's own system tap with this app's
+ * output excluded (see MAC_SYSTEM_AUDIO_WITHOUT_SELF). Linux has neither, so
+ * its behaviour (straight to loopback) is unchanged.
  */
 async function respondToDisplayMedia(
   source: Electron.DesktopCapturerSource,
@@ -505,6 +532,13 @@ async function respondToDisplayMedia(
       "pass --allow-system-audio-mix to opt into the raw system mix instead",
     );
     answer({ video: videoSource });
+    return;
+  }
+  if (process.platform === "darwin") {
+    appAudioLog(
+      "screen share: system audio through Chromium's tap, excluding this app's own output",
+    );
+    answer({ video: videoSource, audio: MAC_SYSTEM_AUDIO_WITHOUT_SELF });
     return;
   }
   appAudioLog(
