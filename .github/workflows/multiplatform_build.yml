@@ -55,41 +55,62 @@ jobs:
         run: pnpm package
 
       # macOS has no release job yet, so this is the only place its makers run
-      # at all: `make` packages first, then produces the .dmg and the .zip.
-      # No Apple credentials are present here, so the app is ad-hoc signed --
+      # at all: `make` packages first, then produces a .dmg and a .zip per
+      # architecture. x64 (Intel) is cross-built here; there is no Intel
+      # runner image new enough to compile the Icon Composer app icon.
+      # No Apple credentials are present, so the apps are ad-hoc signed --
       # see the MAC_SIGNING_IDENTITY comment in forge.config.ts.
       - name: Make (macOS)
         if: runner.os == 'macOS'
-        run: pnpm make
+        run: pnpm run make --arch=arm64,x64
 
       # Packaging succeeding says nothing about whether the result starts. On
       # Apple Silicon a binary whose signature does not verify is killed by the
       # kernel at exec, before any of our code runs, and the build that
       # produced it is green all the way through. Staying alive for a few
-      # seconds is the only check that catches that.
+      # seconds is the only check that catches that. The x64 build runs under
+      # Rosetta, which does not enforce signatures, so for it this only proves
+      # the cross-built app and its native modules load.
       - name: Launch smoke test (macOS)
         if: runner.os == 'macOS'
         run: |
-          APP="out/Stoat-darwin-$(node -p process.arch)/Stoat.app"
-          plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist"
-          codesign --display --verbose=2 "$APP" 2>&1 | grep -E '^(Signature|Authority|TeamIdentifier)' || true
-          codesign --verify --deep --strict "$APP"
+          for ARCH in arm64 x64; do
+            APP="out/Stoat-darwin-$ARCH/Stoat.app"
+            BIN="$APP/Contents/MacOS/stoat-desktop"
+            echo "::group::$ARCH"
+            plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist"
+            lipo -archs "$BIN"
+            codesign --verify --deep --strict "$APP"
 
-          "$APP/Contents/MacOS/stoat-desktop" --hidden &
-          PID=$!
-          sleep 15
-          if ! kill -0 "$PID" 2>/dev/null; then
-            wait "$PID" && CODE=0 || CODE=$?
-            echo "::error::Stoat.app exited within 15s of launch (exit code $CODE; 137 means it was killed, which on Apple Silicon usually means an invalid code signature)."
-            exit 1
-          fi
-          kill "$PID"
+            if [ "$ARCH" = x64 ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+              echo "::notice::Rosetta is not available on this runner; the x64 build was verified but not launched."
+              echo "::endgroup::"
+              continue
+            fi
+
+            "$BIN" --hidden &
+            PID=$!
+            sleep 15
+            if ! kill -0 "$PID" 2>/dev/null; then
+              wait "$PID" && CODE=0 || CODE=$?
+              echo "::error::The $ARCH Stoat.app exited within 15s of launch (exit code $CODE; 137 means it was killed, which on Apple Silicon usually means an invalid code signature)."
+              exit 1
+            fi
+
+            # Both builds share one single-instance lock, so the next launch
+            # would quit on the spot if this one were still shutting down.
+            kill "$PID"
+            for _ in $(seq 20); do kill -0 "$PID" 2>/dev/null || break; sleep 0.5; done
+            kill -9 "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+            echo "::endgroup::"
+          done
 
       - name: Upload macOS build
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
-          name: stoat-macos-${{ runner.arch }}
+          name: stoat-macos
           path: |
             out/make/**/*.dmg
             out/make/**/*.zip

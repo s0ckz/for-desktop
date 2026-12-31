@@ -115,7 +115,9 @@ Without Apple credentials the app is ad-hoc signed. It runs, but Gatekeeper bloc
 | `APPLE_SIGNING_IDENTITY` | Certificate common name, e.g. `Developer ID Application: Example Ltd (TEAMID1234)`. Enables signing. |
 | `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Apple ID, an app-specific password for it, and the team id. With all three set as well, the app is notarised. |
 
-The `Multiplatform Build` workflow uploads the ad-hoc signed `.dmg` and `.zip` from every run as the `stoat-macos-ARM64` artifact. macOS builds are not attached to releases yet.
+`mise make` builds for the host architecture only. `pnpm run make --arch=arm64,x64` on an Apple Silicon Mac builds both, cross-compiling the Intel one.
+
+The `Multiplatform Build` workflow uploads the ad-hoc signed `.dmg` and `.zip` for both architectures from every run as the `stoat-macos` artifact. macOS builds are not attached to releases yet.
 
 ## Screen share diagnostics
 
