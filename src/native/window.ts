@@ -358,6 +358,33 @@ function captureFpsCap(): number | null {
 }
 
 /**
+ * What `--allow-system-audio-mix` means on macOS: the whole system mix minus
+ * everything this app plays. Other voice apps are still in it, which is why
+ * it is opt-in and why the default path is mac-app-audio's own tap (see
+ * appAudio.ts), the only one that can leave those out too.
+ *
+ * Plain `"loopback"` does not do that. In Electron 43 / Chromium 150 it taps
+ * every process, ours included, and is only swapped for the excluding
+ * variant when the page asked for `restrictOwnAudio` *and* the OS is 14.2 or
+ * newer (media::IsRestrictOwnAudioSupported). Naming the excluding device
+ * outright depends on neither: Chromium honours it on the CoreAudio tap path
+ * (14.2+, initStereoGlobalTapButExcludeProcesses over the audio service's
+ * own objects) and on the ScreenCaptureKit path before that
+ * (excludesCurrentProcessAudio).
+ *
+ * `{ id, name }` is not in Electron's typings. electron_browser_context.cc
+ * accepts it as a deliberate "escape hatch" and the id is a Chromium
+ * constant (AudioDeviceDescription::kLoopbackWithoutChromeId), so both can
+ * move on an Electron upgrade. They fail safe: an unrecognised shape rejects
+ * the request, and an unrecognised id yields a track with no audio. Neither
+ * falls back to the unfiltered mix.
+ */
+const MAC_SYSTEM_AUDIO_WITHOUT_SELF = {
+  id: "loopbackWithoutChrome",
+  name: "System audio",
+} as unknown as Electron.Streams["audio"];
+
+/**
  * Answer a display media request, preferring audio from just the shared
  * application.
  *
@@ -372,8 +399,10 @@ function captureFpsCap(): number | null {
  * instead; if even that fails, we share video only and log why, rather than
  * silently reintroducing the leak. `--allow-system-audio-mix` is the
  * deliberate escape hatch back to Chromium's raw loopback, and it is now the
- * *only* route to it. Non-Windows platforms have no appAudio system-mix path
- * to fall back from, so their behaviour (straight to loopback) is unchanged.
+ * *only* route to it. macOS follows the same rule through mac-app-audio,
+ * except that its escape hatch is Chromium's tap with this app's own output
+ * still excluded (see MAC_SYSTEM_AUDIO_WITHOUT_SELF). Linux has neither, so
+ * its behaviour (straight to loopback) is unchanged.
  */
 async function respondToDisplayMedia(
   source: Electron.DesktopCapturerSource,
@@ -493,18 +522,29 @@ async function respondToDisplayMedia(
   // the bug this module exists to fix: it is the entire system mix,
   // including whatever voice call the sharer is on. So on Windows we share
   // video only by default, unless the user has opted into the raw mix with
-  // --allow-system-audio-mix. Non-Windows platforms never had a system-mix
-  // path to fall back from, so they go straight to loopback as before.
+  // --allow-system-audio-mix. The same goes for macOS, where "no system
+  // mix" also covers every release before 14.2 (no tap API) and a refused
+  // System Audio Recording permission. Linux never had a system-mix path to
+  // fall back from, so it goes straight to loopback as before.
+  const filtersSystemMix =
+    process.platform === "win32" || process.platform === "darwin";
   if (
-    process.platform === "win32" &&
+    filtersSystemMix &&
     !app.commandLine.hasSwitch("allow-system-audio-mix")
   ) {
     appAudioLog(
-      "screen share: no system-mix audio and Chromium loopback is disabled by default on Windows",
-      "(it would rebroadcast any voice call the sharer is on) - sharing video only;",
-      "pass --allow-system-audio-mix to opt into the raw system mix instead",
+      "screen share: no system-mix audio and Chromium loopback is disabled by default on this platform",
+      "(it would rebroadcast other voice apps the sharer has open) - sharing video only;",
+      "pass --allow-system-audio-mix to opt into the unfiltered system mix instead",
     );
     answer({ video: videoSource });
+    return;
+  }
+  if (process.platform === "darwin") {
+    appAudioLog(
+      "screen share: system audio through Chromium's tap, excluding only this app's own output",
+    );
+    answer({ video: videoSource, audio: MAC_SYSTEM_AUDIO_WITHOUT_SELF });
     return;
   }
   appAudioLog(
@@ -1299,8 +1339,9 @@ export function createMainWindow() {
   // Create display media request handler
   session.defaultSession.setDisplayMediaRequestHandler(
     (request, callback) => {
-      // If this never appears in the log, the OS picker handled the request and
-      // we never got the chance to pick per-app audio.
+      // If this never appears in the log, something other than this handler
+      // answered the request (see useSystemPicker below) and nothing here,
+      // audio included, ran.
       appAudioLog(
         "display media request received; audioRequested =",
         String(request.audioRequested),
@@ -1462,7 +1503,14 @@ export function createMainWindow() {
           cancel();
         });
     },
-    { useSystemPicker: true },
+    // Must stay false. With the system picker, macOS 15+ answers the request
+    // itself and -- as Electron documents -- never invokes the handler
+    // above. Everything this app does for a share hangs off that handler:
+    // its own picker with the "Share audio" choice, and the audio capture
+    // behind it (respondToDisplayMedia). A share picked through the OS came
+    // back with a video track only, which the web client reports as "Audio
+    // disabled by browser", whatever permissions had been granted.
+    { useSystemPicker: false },
   );
 
   // A single handler for the whole app's life, dispatching to whichever

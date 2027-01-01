@@ -1,0 +1,15 @@
+{
+  "name": "mac-app-audio",
+  "version": "1.0.0",
+  "description": "System audio capture for macOS that leaves chosen applications out of the mix (CoreAudio process taps).",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "gypfile": true,
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "dependencies": {
+    "node-addon-api": "^8.3.0"
+  }
+}

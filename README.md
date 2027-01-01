@@ -39,6 +39,7 @@ Two things to know about how updates actually reach users:
 
 - **Auto-update only works for the `Setup.exe` install.** The app uses Squirrel.Windows for updates, and Squirrel only knows how to patch an install it made itself. The portable `.zip` build (only ever produced by the rolling pre-release below, not by a versioned release) has no updater wired into it at all -- it has to be re-downloaded by hand for a new version.
 - **The rolling `win-per-app-audio` build is not, and cannot be, an update source.** It publishes a "latest main build" download on a fixed tag for testing, and it's deliberately marked as a pre-release so it doesn't fight with real releases for that tag name. `update.electronjs.org` (what the app's auto-updater talks to) only ever serves the latest release that is *both* semver-tagged *and* not a pre-release, so it ignores that build entirely -- by design, not by accident.
+- **macOS installs do not auto-update.** The `.dmg` files attached to each release are ad-hoc signed, and Squirrel.Mac only updates an app signed with a Developer ID. A macOS user gets a new version by downloading the new `.dmg` and replacing the app. See [Building for macOS](#building-for-macos).
 
 ## Development Guide
 
@@ -103,6 +104,36 @@ mise assets
 ```
 
 Currently, this is required to build, any forks are expected to provide their own assets.
+
+### Building for macOS
+
+`mise make` on a Mac produces `out/make/Stoat-<version>-<arch>.dmg` and `out/make/zip/darwin/<arch>/Stoat-darwin-<arch>-<version>.zip`. The host has to run macOS 26 with Xcode 26 or newer: the app icon is an Icon Composer `.icon` bundle, which only that `actool` can compile.
+
+Without Apple credentials the app is ad-hoc signed. It runs, but Gatekeeper blocks a downloaded copy until the user allows it under System Settings → Privacy & Security, and auto-update (Squirrel.Mac) refuses to run at all. A Developer ID build needs the certificate in the keychain and these variables set for `make`:
+
+| Variable | Purpose |
+| --- | --- |
+| `APPLE_SIGNING_IDENTITY` | Certificate common name, e.g. `Developer ID Application: Example Ltd (TEAMID1234)`. Enables signing. |
+| `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Apple ID, an app-specific password for it, and the team id. With all three set as well, the app is notarised. |
+
+`mise make` builds for the host architecture only. `pnpm run make --arch=arm64,x64` on an Apple Silicon Mac builds both, cross-compiling the Intel one.
+
+The `Multiplatform Build` workflow uploads the ad-hoc signed `.dmg` and `.zip` for both architectures from every pull request run as the `stoat-macos` artifact.
+
+Releases carry macOS builds too. When a push to `main` cuts a versioned release (see [Releases & Auto-Update](#releases--auto-update)), the `macos` job of `win-app-audio.yml` builds the same tag and attaches `Stoat-<version>-arm64.dmg` and `Stoat-<version>-x64.dmg` a few minutes after the Windows assets appear. If GitHub has no macOS runner free within 15 minutes it cancels that job and the release is left without macOS files; *Re-run failed jobs* on that run builds and attaches them.
+
+### Screen share audio on macOS
+
+Screen share audio comes from `native/mac-app-audio`, a CoreAudio process tap, and follows the same path as the Windows captures from there on.
+
+- **Whole screen:** everything audible except Stoat itself and the voice apps in `MAC_VOICE_APP_BLOCKLIST` (`src/native/appAudio.ts`).
+- **Window:** only the application that owns the window: its bundle, its helper bundles and its child processes. An application that plays its sound through a system service rather than a process of its own may not be captured; Safari is the likely case and has not been tested. Sharing one of Stoat's own windows never carries audio.
+- It needs macOS 14.2 or newer and the *System Audio Recording* permission. macOS asks for it on the first share with audio, and the app's main process waits for the answer.
+- Without either, the share is video only. For a whole-screen share, `--allow-system-audio-mix` switches to Chromium's own tap instead, which leaves out Stoat but nothing else.
+- The tap's process list is re-applied once a second, so a blocklisted app that starts mid-share, or a shared application that only then starts playing, is picked up within about that long.
+- Shares are answered by Stoat's own picker, not the macOS one: with the system picker the app is never told a share began, so none of the above can run.
+
+The diagnostic log is off by default on macOS, so a released build writes nothing to disk. Start the app with `--diagnostic-log` to get `~/Library/Application Support/stoat-desktop/logs/app-audio.log` (rotated, about 10 MiB at most), for example `open -a Stoat --args --diagnostic-log`. `native/mac-app-audio/test-pcm.cc` covers the exclusion rule and the sample conversion and runs on any host; the CoreAudio half can only be exercised on a Mac.
 
 ## Screen share diagnostics
 

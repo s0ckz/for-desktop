@@ -51,4 +51,30 @@ jobs:
         run: pnpm ci -F stoat-desktop
 
       - name: Build
+        if: runner.os != 'macOS'
         run: pnpm package
+
+      # `make` packages first, then produces a .dmg and a .zip per
+      # architecture. x64 (Intel) is cross-built on this arm64 runner, so one
+      # job yields both and can launch both (the Intel one under Rosetta).
+      # No Apple credentials are present, so the apps are ad-hoc signed --
+      # see the MAC_SIGNING_IDENTITY comment in forge.config.ts. The release
+      # build in win-app-audio.yml does the same and attaches the .dmg files.
+      - name: Make (macOS)
+        if: runner.os == 'macOS'
+        run: pnpm run make --arch=arm64,x64
+
+      - name: Launch smoke test (macOS)
+        if: runner.os == 'macOS'
+        run: bash .github/scripts/macos-smoke-test.sh
+
+      - name: Upload macOS build
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stoat-macos
+          path: |
+            out/make/**/*.dmg
+            out/make/**/*.zip
+          if-no-files-found: error
+          retention-days: 14

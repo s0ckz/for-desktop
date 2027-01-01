@@ -17,6 +17,14 @@
 // the mix, so the far end of a screen share heard the call it was already on,
 // including its own voice coming back delayed.
 //
+// macOS does both through native/mac-app-audio, with one CoreAudio tap per
+// share instead of one client per process: for a window, a tap over the
+// application that owns it (its bundle, helper bundles and child
+// processes); for a whole screen, a tap over everything audible except a
+// list of applications. That list is the same idea -- MAC_VOICE_APP_BLOCKLIST
+// below, plus this app's own bundle -- and the PCM either tap produces takes
+// the identical route to the renderer.
+//
 // Everything here degrades quietly: if the native module is missing, the OS
 // is too old, or activation fails, we report failure and the caller decides
 // what to do. For *either* mode that means sharing video with no audio at
@@ -73,12 +81,58 @@ export const VOICE_APP_BLOCKLIST = [
   "cpthost.exe",
 ];
 
+/**
+ * The same list for macOS, as bundle identifiers.
+ *
+ * An entry covers the application and its helper bundles
+ * ("com.hnc.Discord" also matches "com.hnc.Discord.helper"), which matters
+ * because Electron- and Chromium-based apps play their audio from a helper.
+ * Lowercase: mac-app-audio lowercases what CoreAudio reports before
+ * comparing.
+ */
+export const MAC_VOICE_APP_BLOCKLIST = [
+  "com.hnc.discord",
+  "com.hnc.discordptb",
+  "com.hnc.discordcanary",
+  "com.hnc.discorddevelopment",
+  "dev.vencord.vesktop",
+  "com.tinyspeck.slackmacgap",
+  "com.microsoft.teams",
+  "com.microsoft.teams2",
+  "us.zoom.xos",
+];
+
+const IS_MAC = process.platform === "darwin";
+
+/** The blocklist that applies on this platform. */
+const VOICE_APPS = IS_MAC ? MAC_VOICE_APP_BLOCKLIST : VOICE_APP_BLOCKLIST;
+
+/**
+ * Whether a process, as named by the native module's listAudioProcesses()
+ * (exe basename on Windows, bundle id on macOS), is on the blocklist. The
+ * native side makes the real decision; this mirrors its rule so the log can
+ * say which audible apps were kept out.
+ */
+function isBlocklisted(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (!IS_MAC) return VOICE_APPS.includes(lower);
+  return VOICE_APPS.some((id) => lower === id || lower.startsWith(`${id}.`));
+}
+
 // A packaged Electron app on Windows has no console attached, so anything we
 // print is lost. Diagnostics go to a file the user can actually find.
+//
+// On macOS the file is opt-in (--diagnostic-log): released builds there write
+// nothing to disk, and every caller below already treats a null path as "no
+// file". Where it is on, rotation keeps it to about 10 MiB in total
+// (diagnosticLog.ts). Lines still go to stdout either way.
 let logPath: string | null = null;
+let fileLogEnabled: boolean | null = null;
 
 export function appAudioLogPath() {
   if (logPath) return logPath;
+  fileLogEnabled ??= !IS_MAC || app.commandLine.hasSwitch("diagnostic-log");
+  if (!fileLogEnabled) return null;
   try {
     const dir = join(app.getPath("userData"), "logs");
     mkdirSync(dir, { recursive: true });
@@ -306,13 +360,20 @@ let nativeLoadError: string | null = null;
 
 function loadNative(): NativeModule | null {
   if (native || nativeLoadError) return native;
-  if (process.platform !== "win32") {
-    nativeLoadError = "not windows";
+  if (process.platform !== "win32" && !IS_MAC) {
+    nativeLoadError = "unsupported platform";
     return null;
   }
   try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    native = require("win-app-audio") as NativeModule;
+    // mac-app-audio exposes the same surface. The one gap is windowState(),
+    // which it answers with null ("cannot tell").
+    native = (
+      IS_MAC
+        ? // eslint-disable-next-line @typescript-eslint/no-var-requires
+          require("mac-app-audio")
+        : // eslint-disable-next-line @typescript-eslint/no-var-requires
+          require("win-app-audio")
+    ) as NativeModule;
   } catch (err) {
     nativeLoadError = String((err as Error)?.message ?? err);
     log("native module unavailable:", nativeLoadError);
@@ -408,7 +469,9 @@ let refusedPidsLogged: Set<number> = new Set();
  * clients (a silence heartbeat, verified on this machine) -- so no chunks at
  * all, for anything meaningfully longer than that cadence, is an unambiguous
  * death signal, never a legitimately silent machine. Generous relative to
- * 10ms to absorb scheduler jitter under load.
+ * 10ms to absorb scheduler jitter under load. The same holds on macOS, where
+ * chunks follow the audio device's own IO cycle, which runs whether or not
+ * anything is playing.
  */
 const SYSTEM_STALL_MS = 1500;
 /**
@@ -629,7 +692,7 @@ async function beginCapture(
   // system mode
   let report: MixReport;
   try {
-    report = mod.startSystemExcluding(VOICE_APP_BLOCKLIST, onSystemChunk);
+    report = mod.startSystemExcluding(VOICE_APPS, onSystemChunk);
   } catch (err) {
     log(
       "capture failed to start (system mix):",
@@ -822,7 +885,7 @@ function checkSystemMembership() {
   const stillAudible = new Set<number>();
   for (const proc of audible) {
     stillAudible.add(proc.pid);
-    if (!VOICE_APP_BLOCKLIST.includes(proc.name.toLowerCase())) continue;
+    if (!isBlocklisted(proc.name)) continue;
     if (currentPids.has(proc.pid)) continue;
     if (refusedPidsLogged.has(proc.pid)) continue;
     refusedPidsLogged.add(proc.pid);
@@ -1011,15 +1074,21 @@ export function initAppAudio() {
     nativeLoadError ? `(${nativeLoadError})` : "",
   );
   log("per-process capture supported:", isAppAudioSupported());
-  log("voice-app blocklist:", VOICE_APP_BLOCKLIST);
-  if (mod) {
+  log("voice-app blocklist:", VOICE_APPS);
+  // Skipped on macOS: nothing there should touch CoreAudio's process list
+  // before the user has actually started a share.
+  if (mod && !IS_MAC) {
     try {
       log("audible processes at startup:", mod.listAudioProcesses());
     } catch (err) {
       log("could not enumerate audible processes at startup:", String(err));
     }
   }
-  log("log file:", appAudioLogPath() ?? "(unavailable)");
+  log(
+    "log file:",
+    appAudioLogPath() ??
+      (IS_MAC ? "(off; start with --diagnostic-log)" : "(unavailable)"),
+  );
 
   ipcMain.handle("appAudio:getLogPath", () => appAudioLogPath());
   ipcMain.on("appAudio:openLogs", () => {

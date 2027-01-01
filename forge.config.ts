@@ -1,5 +1,6 @@
 import { MakerAppX } from "@electron-forge/maker-appx";
 import { MakerDeb } from "@electron-forge/maker-deb";
+import { MakerDMG } from "@electron-forge/maker-dmg";
 import { MakerFlatpak } from "@electron-forge/maker-flatpak";
 import { MakerFlatpakOptionsConfig } from "@electron-forge/maker-flatpak/dist/Config";
 import { MakerSquirrel } from "@electron-forge/maker-squirrel";
@@ -9,8 +10,11 @@ import { VitePlugin } from "@electron-forge/plugin-vite";
 import { PublisherGithub } from "@electron-forge/publisher-github";
 import type { ForgeConfig } from "@electron-forge/shared-types";
 import { FuseV1Options, FuseVersion } from "@electron/fuses";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+
+import { version } from "./package.json";
 
 // import { globSync } from "node:fs";
 
@@ -19,9 +23,44 @@ const STRINGS = {
   name: "Stoat",
   execName: "stoat-desktop",
   description: "Open source user-first chat platform.",
+  // Same reverse-DNS id the Flatpak and AppStream metadata already use.
+  // macOS keys privacy grants (microphone, camera, screen recording), the
+  // notification identity and the notarisation ticket to it, so changing it
+  // after a release makes every installed copy re-ask for all of them.
+  bundleId: "chat.stoat.StoatDesktop",
 };
 
 const ASSET_DIR = "assets/desktop";
+
+/**
+ * macOS code signing and notarisation, both opt-in through the environment
+ * so a machine without an Apple Developer ID still produces a runnable app.
+ *
+ * `osxSign` has to be absent -- not merely failing -- when there is no
+ * certificate. Flipping fuses rewrites the Electron binary and invalidates
+ * the ad-hoc signature it shipped with, and Apple Silicon refuses to start a
+ * binary whose signature does not verify. FusesPlugin re-applies an ad-hoc
+ * signature after flipping, but only when `osxSign` is unset. With it set and
+ * no identity in the keychain, @electron/osx-sign throws "No identity found
+ * for signing", @electron/packager downgrades that to a warning
+ * (`continueOnError` defaults to true), and the result is an arm64 .app that
+ * packages cleanly and is killed on launch.
+ *
+ * APPLE_SIGNING_IDENTITY is the certificate's common name, e.g.
+ * "Developer ID Application: Example Ltd (TEAMID1234)".
+ */
+const MAC_SIGNING_IDENTITY = process.env.APPLE_SIGNING_IDENTITY;
+const MAC_NOTARIZE =
+  MAC_SIGNING_IDENTITY &&
+  process.env.APPLE_ID &&
+  process.env.APPLE_PASSWORD &&
+  process.env.APPLE_TEAM_ID
+    ? {
+        appleId: process.env.APPLE_ID,
+        appleIdPassword: process.env.APPLE_PASSWORD,
+        teamId: process.env.APPLE_TEAM_ID,
+      }
+    : undefined;
 
 /**
  * Build targets for the desktop app
@@ -40,6 +79,18 @@ const makers: ForgeConfig["makers"] = [
     copyright: "Copyright (C) 2025 Revolt Platforms LTD",
   }),
   new MakerZIP({}),
+  // macOS only. The .zip above is what Squirrel.Mac auto-update consumes; the
+  // .dmg is the drag-to-Applications download a person actually opens.
+  //
+  // The name carries the architecture because Forge runs the makers of every
+  // requested architecture concurrently and MakerDMG builds at a fixed
+  // `<name>.dmg`, only renaming it afterwards: left at its default,
+  // `make --arch=arm64,x64` fails with "Target already exists".
+  new MakerDMG((arch) => ({
+    format: "ULFO",
+    name: `${STRINGS.name}-${version}-${arch}`,
+    title: STRINGS.name,
+  })),
   new MakerFlatpak({
     options: {
       id: "chat.stoat.StoatDesktop",
@@ -130,13 +181,28 @@ const config: ForgeConfig = {
       process.platform === "darwin"
         ? `${ASSET_DIR}/icon.icon`
         : `${ASSET_DIR}/icon`,
-    osxSign: {
-      optionsForFile: () => {
-        return {
-          entitlements: "./entitlements.plist",
-        };
-      },
+    appBundleId: STRINGS.bundleId,
+    appCategoryType: "public.app-category.social-networking",
+    // Shown in the macOS permission prompts. AudioCapture is the system-audio
+    // tap behind screen share audio (`audio: "loopback"`), required from
+    // macOS 14.2.
+    usageDescription: {
+      Microphone: "Stoat uses the microphone for voice and video calls.",
+      Camera: "Stoat uses the camera for video calls.",
+      AudioCapture:
+        "Stoat captures system audio when you share your screen with sound.",
     },
+    osxSign: MAC_SIGNING_IDENTITY
+      ? {
+          identity: MAC_SIGNING_IDENTITY,
+          optionsForFile: () => {
+            return {
+              entitlements: "./entitlements.plist",
+            };
+          },
+        }
+      : undefined,
+    osxNotarize: MAC_NOTARIZE,
 
     // extraResource: [
     //   // include all the asset files
@@ -146,45 +212,65 @@ const config: ForgeConfig = {
   rebuildConfig: {},
   makers,
   hooks: {
-    // Copy the node-pipewire dist to the app on linux
+    // Unsigned macOS builds only: seal the finished bundle. FusesPlugin's
+    // ad-hoc signature (see MAC_SIGNING_IDENTITY above) is applied while the
+    // bundle is still the stock Electron.app; @electron/packager then rewrites
+    // Info.plist and renames the executables and helpers, so every Mach-O in
+    // it is individually valid -- which is all the kernel needs to start it --
+    // but the bundle no longer matches its own seal and fails
+    // `codesign --verify`. Signing once more over the final layout fixes that.
+    postPackage: async (_config, { platform, outputPaths }) => {
+      if (platform !== "darwin" || MAC_SIGNING_IDENTITY) return;
+      for (const dir of outputPaths) {
+        execFileSync(
+          "codesign",
+          [
+            "--force",
+            "--deep",
+            "--sign",
+            "-",
+            path.join(dir, `${STRINGS.name}.app`),
+          ],
+          { stdio: "inherit" },
+        );
+      }
+    },
     packageAfterCopy: async (_config, buildPath, _version, platform) => {
-      // Per-application screen share audio (Windows only). Ship the compiled
-      // addon plus its loader; node-addon-api is header-only and not needed at
-      // runtime, so node_modules is deliberately skipped.
-      if (platform === "win32") {
-        const from = "node_modules/win-app-audio";
-        const to = path.join(buildPath, "node_modules/win-app-audio");
+      // The native addons are file: dependencies, so Forge prunes them and
+      // each compiled binary has to be copied in by hand. Without this the
+      // app packages cleanly, finds no binary at runtime, and silently takes
+      // the fallback path -- which on Windows is exactly what the "Confirm
+      // addon shipped" gate in win-app-audio.yml exists to catch.
+      //
+      // win-app-audio: per-application screen share audio.
+      // win-capture:   GPU-downscaled window capture.
+      // mac-app-audio: screen share system audio minus voice apps. Built as
+      //                one universal binary, so the same file serves both the
+      //                arm64 and the x64 package.
+      const addons: Record<string, [name: string, binary: string][]> = {
+        win32: [
+          ["win-app-audio", "win_app_audio"],
+          ["win-capture", "win_capture"],
+        ],
+        darwin: [["mac-app-audio", "mac_app_audio"]],
+      };
+      for (const [name, binary] of addons[platform] ?? []) {
+        const from = path.join("node_modules", name);
+        const to = path.join(buildPath, "node_modules", name);
         fs.mkdirSync(path.join(to, "build/Release"), { recursive: true });
+        // node-addon-api is header-only and not needed at runtime, so the
+        // addon's own node_modules is deliberately skipped.
         for (const entry of [
           "package.json",
           "index.js",
           "index.d.ts",
-          "build/Release/win_app_audio.node",
+          `build/Release/${binary}.node`,
         ]) {
           fs.cpSync(path.join(from, entry), path.join(to, entry));
         }
       }
 
-      // GPU-downscaled window capture (Windows only). Same story as
-      // win-app-audio above: it is a file: dependency, so Forge prunes it and
-      // the compiled addon has to be copied in by hand. Without this the app
-      // packages cleanly, finds no binary at runtime, and silently falls back
-      // to Chromium capture at the old frame rate -- which is exactly what the
-      // "Confirm addon shipped" gate in win-app-audio.yml exists to catch.
-      if (platform === "win32") {
-        const from = "node_modules/win-capture";
-        const to = path.join(buildPath, "node_modules/win-capture");
-        fs.mkdirSync(path.join(to, "build/Release"), { recursive: true });
-        for (const entry of [
-          "package.json",
-          "index.js",
-          "index.d.ts",
-          "build/Release/win_capture.node",
-        ]) {
-          fs.cpSync(path.join(from, entry), path.join(to, entry));
-        }
-      }
-
+      // Copy the node-pipewire dist to the app on linux
       if (platform === "linux") {
         // Copy only the files we need to run the code, which is dist, LICENSE, and package.json
         fs.cpSync(

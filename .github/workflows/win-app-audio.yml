@@ -2,6 +2,11 @@ name: Windows per-app audio build
 
 # Builds the Windows app with the native per-process audio capture module and
 # uploads the installer, so the addon never has to be compiled by hand.
+#
+# It is also the release pipeline for both desktop platforms: when a push to
+# main warrants a versioned release, the Windows job publishes it and the
+# macOS job at the bottom then builds the same tag and attaches its .dmg
+# files. The name is kept because other things refer to it.
 
 on:
   push:
@@ -47,6 +52,11 @@ jobs:
     # breaking every native module build. VS2022 is present on windows-2022.
     runs-on: windows-2022
     timeout-minutes: 45
+
+    # Empty unless this run published a versioned release, which is the macOS
+    # job's cue: there is nothing for it to attach its builds to otherwise.
+    outputs:
+      release_version: ${{ steps.publish.outcome == 'success' && steps.release.outputs.version || '' }}
 
     # forge.config.ts only skips the AppX and Deb makers when PLATFORM is set;
     # its own comment warns that the AppX maker freezes CI.
@@ -731,6 +741,7 @@ jobs:
       # gated on the bump having actually succeeded, not merely on a
       # release having been wanted.
       - name: Publish versioned release
+        id: publish
         if: steps.bump.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -885,3 +896,90 @@ jobs:
             echo "::error::A ${{ steps.release.outputs.bump }} release (v${{ steps.release.outputs.version }}) was due on this push but did not happen -- see the 'Bump version and tag' step above for the actual cause. The rolling win-per-app-audio pre-release was still rebuilt and republished from unbumped source; only the versioned release is missing."
           fi
           exit 1
+
+  # The macOS half of a versioned release. Runs only after the Windows job has
+  # published one, checks out that release's tag -- the exact commit the
+  # Windows build came from -- and attaches one .dmg per architecture to it.
+  #
+  # Things worth knowing before touching this:
+  #   - It runs after the release is already public, so for a few minutes a
+  #     new release has Windows assets only. Holding the release back until
+  #     this finishes would instead make every Windows release wait on macOS
+  #     runner availability, which is poor: GitHub cancels a job that no
+  #     hosted macOS runner picks up within 15 minutes, and that happens.
+  #     When it does, this job shows as cancelled and the release simply has
+  #     no macOS files; "Re-run failed jobs" on the run builds and attaches
+  #     them without touching the Windows half.
+  #   - The builds are ad-hoc signed (no Apple Developer ID; see
+  #     MAC_SIGNING_IDENTITY in forge.config.ts). Gatekeeper makes the user
+  #     approve the app once, and Squirrel.Mac cannot auto-update it, which is
+  #     why only the .dmg files are attached and the update .zip files are
+  #     not: nothing could consume them.
+  #   - This whole workflow shares one concurrency group, so a later push's
+  #     release waits for this job too.
+  macos:
+    name: Build macOS app
+    needs: build
+    if: needs.build.outputs.release_version != ''
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    env:
+      VERSION: ${{ needs.build.outputs.release_version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.build.outputs.release_version }}
+
+      - name: Checkout assets
+        run: git -c submodule."assets".update=checkout submodule update --init assets
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
+
+      # The tag carries the version; package.json in the tagged commit does
+      # not (see "Bump version and tag" above, which only edits the Windows
+      # job's working tree). Same edit here, same reason: the app reports this
+      # version and the .dmg files are named after it.
+      - name: Set version
+        run: |
+          node -e "
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            pkg.version = process.env.VERSION;
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+          "
+          node -p "'package.json version: ' + require('./package.json').version"
+
+      - name: Install dependencies
+        run: pnpm ci -F stoat-desktop
+
+      - name: Make
+        run: pnpm run make --arch=arm64,x64
+
+      - name: Launch smoke test
+        run: bash .github/scripts/macos-smoke-test.sh
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          ASSETS=(out/make/*.dmg)
+          printf '%s\n' "${ASSETS[@]}"
+          if [ "${#ASSETS[@]}" -ne 2 ]; then
+            echo "::error::Expected one .dmg per architecture (2) under out/make, found ${#ASSETS[@]}."
+            exit 1
+          fi
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
+          echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/v$VERSION"
