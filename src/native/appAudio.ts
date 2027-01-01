@@ -121,10 +121,18 @@ function isBlocklisted(name: string): boolean {
 
 // A packaged Electron app on Windows has no console attached, so anything we
 // print is lost. Diagnostics go to a file the user can actually find.
+//
+// On macOS the file is opt-in (--diagnostic-log): released builds there write
+// nothing to disk, and every caller below already treats a null path as "no
+// file". Where it is on, rotation keeps it to about 10 MiB in total
+// (diagnosticLog.ts). Lines still go to stdout either way.
 let logPath: string | null = null;
+let fileLogEnabled: boolean | null = null;
 
 export function appAudioLogPath() {
   if (logPath) return logPath;
+  fileLogEnabled ??= !IS_MAC || app.commandLine.hasSwitch("diagnostic-log");
+  if (!fileLogEnabled) return null;
   try {
     const dir = join(app.getPath("userData"), "logs");
     mkdirSync(dir, { recursive: true });
@@ -1076,7 +1084,11 @@ export function initAppAudio() {
       log("could not enumerate audible processes at startup:", String(err));
     }
   }
-  log("log file:", appAudioLogPath() ?? "(unavailable)");
+  log(
+    "log file:",
+    appAudioLogPath() ??
+      (IS_MAC ? "(off; start with --diagnostic-log)" : "(unavailable)"),
+  );
 
   ipcMain.handle("appAudio:getLogPath", () => appAudioLogPath());
   ipcMain.on("appAudio:openLogs", () => {
